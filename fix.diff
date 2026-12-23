@@ -1,0 +1,236 @@
+diff --git a/src/qs_dcdr_ao.F b/src/qs_dcdr_ao.F
+index 497ae0b1f0..3dff310632 100644
+--- a/src/qs_dcdr_ao.F
++++ b/src/qs_dcdr_ao.F
+@@ -698,7 +698,7 @@ CONTAINS
+ 
+          NULLIFY (k_block)
+          CALL dbcsr_get_block_p(matrix, irow, icol, k_block, found)
+-         CPASSERT(found)
++         IF (.NOT. found) CYCLE  ! removed by EPS_FILTER_MATRIX, stays zero
+ 
+          IF (direction_Or) THEN
+             IF (jatom /= lambda) k_block(:, :) = 0._dp
+diff --git a/src/qs_dcdr_utils.F b/src/qs_dcdr_utils.F
+index da061999a6..ab396d513f 100644
+--- a/src/qs_dcdr_utils.F
++++ b/src/qs_dcdr_utils.F
+@@ -931,8 +931,6 @@ CONTAINS
+       DO ispin = 1, nspins
+          CALL dbcsr_init_p(dcdr_env%hamiltonian1(ispin)%matrix)
+          CALL dbcsr_init_p(dcdr_env%perturbed_dm_correction(ispin)%matrix)
+-         CALL dbcsr_init_p(dcdr_env%matrix_apply_op_constant(ispin)%matrix)
+-         CALL dbcsr_copy(dcdr_env%matrix_apply_op_constant(ispin)%matrix, matrix_ks(1)%matrix)
+          CALL dbcsr_copy(dcdr_env%perturbed_dm_correction(ispin)%matrix, matrix_ks(1)%matrix)
+       END DO
+ 
+@@ -942,6 +940,9 @@ CONTAINS
+       CALL dbcsr_init_p(dcdr_env%matrix_t1(1)%matrix)
+ 
+       CALL dbcsr_copy(dcdr_env%matrix_s1(1)%matrix, matrix_s(1)%matrix)
++      ! The overlap matrix lacks the blocks removed by EPS_FILTER_MATRIX; the integral matrices copied
++      ! from matrix_s1(1) need them.
++      CALL cp_dbcsr_alloc_block_from_nbl(dcdr_env%matrix_s1(1)%matrix, sab_orb)
+       CALL dbcsr_copy(dcdr_env%matrix_t1(1)%matrix, dcdr_env%matrix_t(1)%matrix)
+ 
+       DO i = 2, 4
+@@ -952,8 +953,10 @@ CONTAINS
+          CALL dbcsr_copy(dcdr_env%matrix_t1(i)%matrix, dcdr_env%matrix_nosym_temp(1)%matrix)
+       END DO
+ 
+-      ! j=1...3: derivative wrt nucleus A, 4...6: wrt nucleus B
+       DO ispin = 1, nspins
++         CALL dbcsr_init_p(dcdr_env%matrix_apply_op_constant(ispin)%matrix)
++         CALL dbcsr_copy(dcdr_env%matrix_apply_op_constant(ispin)%matrix, dcdr_env%matrix_s1(1)%matrix)
++         ! j=1...3: derivative wrt nucleus A, 4...6: wrt nucleus B
+          DO j = 1, 6
+             CALL dbcsr_init_p(dcdr_env%matrix_vhxc_perturbed_basis(ispin, j)%matrix)
+             CALL dbcsr_copy(dcdr_env%matrix_vhxc_perturbed_basis(ispin, j)%matrix, dcdr_env%matrix_s1(1)%matrix)
+diff --git a/src/qs_kpp1_env_methods.F b/src/qs_kpp1_env_methods.F
+index e93352d7f2..274c46fa3b 100644
+--- a/src/qs_kpp1_env_methods.F
++++ b/src/qs_kpp1_env_methods.F
+@@ -21,6 +21,7 @@ MODULE qs_kpp1_env_methods
+                                               dbcsr_copy,&
+                                               dbcsr_p_type,&
+                                               dbcsr_set
++   USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl
+    USE cp_dbcsr_operations,             ONLY: dbcsr_allocate_matrix_set
+    USE cp_log_handling,                 ONLY: cp_to_string
+    USE hartree_local_methods,           ONLY: Vh_1c_gg_integrals
+@@ -57,6 +58,7 @@ MODULE qs_kpp1_env_methods
+                                               integrate_v_rspace_one_center
+    USE qs_kpp1_env_types,               ONLY: qs_kpp1_env_type
+    USE qs_ks_atom,                      ONLY: update_ks_atom
++   USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
+    USE qs_p_env_types,                  ONLY: qs_p_env_type
+    USE qs_rho0_ggrid,                   ONLY: integrate_vhg0_rspace
+    USE qs_rho_atom_types,               ONLY: rho_atom_type
+@@ -389,6 +391,8 @@ CONTAINS
+       TYPE(admm_type), POINTER                           :: admm_env
+       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+       TYPE(dft_control_type), POINTER                    :: dft_control
++      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
++         POINTER                                         :: sab_orb
+       TYPE(pw_env_type), POINTER                         :: pw_env
+       TYPE(qs_rho_type), POINTER                         :: rho
+       TYPE(section_vals_type), POINTER                   :: admm_xc_section
+@@ -396,7 +400,7 @@ CONTAINS
+ ! ------------------------------------------------------------------
+ 
+       CALL get_qs_env(qs_env, pw_env=pw_env, matrix_s=matrix_s, &
+-                      admm_env=admm_env, dft_control=dft_control)
++                      admm_env=admm_env, dft_control=dft_control, sab_orb=sab_orb)
+ 
+       nspins = dft_control%nspins
+ 
+@@ -406,6 +410,8 @@ CONTAINS
+             ALLOCATE (kpp1_env%v_ao(ispin)%matrix)
+             CALL dbcsr_copy(kpp1_env%v_ao(ispin)%matrix, matrix_s(1)%matrix, &
+                             name="kpp1%v_ao-"//ADJUSTL(cp_to_string(ispin)))
++            ! The overlap matrix lacks the blocks removed by EPS_FILTER_MATRIX.
++            CALL cp_dbcsr_alloc_block_from_nbl(kpp1_env%v_ao(ispin)%matrix, sab_orb)
+          END DO
+       END IF
+ 
+diff --git a/src/qs_vcd_ao.F b/src/qs_vcd_ao.F
+index a5b7d2b6f4..78f650fa90 100644
+--- a/src/qs_vcd_ao.F
++++ b/src/qs_vcd_ao.F
+@@ -24,6 +24,7 @@ MODULE qs_vcd_ao
+    USE cp_dbcsr_api,                    ONLY: &
+         dbcsr_add, dbcsr_copy, dbcsr_desymmetrize, dbcsr_finalize, dbcsr_get_block_p, &
+         dbcsr_get_info, dbcsr_init_p, dbcsr_p_type, dbcsr_scale, dbcsr_set, dbcsr_work_create
++   USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl
+    USE cp_dbcsr_operations,             ONLY: dbcsr_allocate_matrix_set,&
+                                               dbcsr_deallocate_matrix_set
+    USE external_potential_types,        ONLY: get_potential,&
+@@ -970,6 +971,8 @@ CONTAINS
+       REAL(KIND=dp)                                      :: edisp
+       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks
+       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_rvxc, matrix_rvxc_desymm
++      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
++         POINTER                                         :: sab_orb
+       TYPE(pw_env_type), POINTER                         :: pw_env
+       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
+       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: v_rspace, v_tau_rspace
+@@ -986,7 +989,8 @@ CONTAINS
+                       pw_env=pw_env, &
+                       input=input, &
+                       v_hartree_rspace=v_hartree_rspace, &
+-                      energy=energy)
++                      energy=energy, &
++                      sab_orb=sab_orb)
+ 
+       CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
+ 
+@@ -1003,6 +1007,8 @@ CONTAINS
+             CALL dbcsr_set(matrix_rvxc_desymm(ispin, idir)%matrix, 0._dp)
+ 
+             CALL dbcsr_copy(matrix_rvxc(ispin, idir)%matrix, matrix_ks(ispin)%matrix)
++            ! The Kohn-Sham matrix lacks the blocks removed by EPS_FILTER_MATRIX.
++            CALL cp_dbcsr_alloc_block_from_nbl(matrix_rvxc(ispin, idir)%matrix, sab_orb)
+             CALL dbcsr_set(matrix_rvxc(ispin, idir)%matrix, 0.0_dp)
+          END DO
+       END DO
+diff --git a/src/qs_vcd_utils.F b/src/qs_vcd_utils.F
+index a10c8430a4..bd69e69289 100644
+--- a/src/qs_vcd_utils.F
++++ b/src/qs_vcd_utils.F
+@@ -334,7 +334,7 @@ CONTAINS
+             CALL dbcsr_init_p(vcd_env%matrix_rrcom(i, j)%matrix)
+             CALL dbcsr_copy(vcd_env%matrix_rrcom(i, j)%matrix, vcd_env%dcdr_env%matrix_nosym_temp(1)%matrix)
+             CALL dbcsr_init_p(vcd_env%matrix_dcom(i, j)%matrix)
+-            CALL dbcsr_copy(vcd_env%matrix_dcom(i, j)%matrix, matrix_ks(1)%matrix)
++            CALL dbcsr_copy(vcd_env%matrix_dcom(i, j)%matrix, vcd_env%dcdr_env%matrix_s1(1)%matrix)
+             CALL dbcsr_set(vcd_env%matrix_dcom(i, j)%matrix, 0._dp)
+ 
+             CALL dbcsr_init_p(vcd_env%matrix_r_rxvr(i, j)%matrix)
+diff --git a/tests/QS/regtest-dcdr/TEST_FILES.toml b/tests/QS/regtest-dcdr/TEST_FILES.toml
+index e6e3f43a82..0168e0757d 100644
+--- a/tests/QS/regtest-dcdr/TEST_FILES.toml
++++ b/tests/QS/regtest-dcdr/TEST_FILES.toml
+@@ -12,6 +12,7 @@
+ "h2o_apt_pbc.inp"          = [{matcher = "M096", tol = 1e-06, ref = -0.938707}]
+ "h2o_apt_pbc_loc.inp"      = [{matcher = "M096", tol = 1e-06, ref = -0.938770}]
+ "h2o_aat.inp"              = [{matcher = "M100", tol = 1e-06, ref = -0.857427}]
++"h2_dimer_aat_filter.inp"  = [{matcher = "M100", tol = 1e-06, ref = 0.184160}]
+ "h2o_apt_fdiff.inp"        = [{matcher = "M127", tol = 1e-04, ref = 0.0009336267}]
+ "h2o_apt_r2scan_fdiff.inp" = [{matcher = "M127", tol = 1e-04, ref = -0.0020178207}]
+ #EOF
+diff --git a/tests/QS/regtest-dcdr/h2_dimer_aat_filter.inp b/tests/QS/regtest-dcdr/h2_dimer_aat_filter.inp
+new file mode 100644
+index 0000000000..ca2f9b169a
+--- /dev/null
++++ b/tests/QS/regtest-dcdr/h2_dimer_aat_filter.inp
+@@ -0,0 +1,70 @@
++&GLOBAL
++  PRINT_LEVEL MEDIUM
++  PROJECT h2_dimer_aat_filter
++  RUN_TYPE ENERGY
++&END GLOBAL
++
++&FORCE_EVAL
++  METHOD Quickstep
++  &DFT
++    BASIS_SET_FILE_NAME GTH_BASIS_SETS
++    POTENTIAL_FILE_NAME POTENTIAL
++    &MGRID
++      CUTOFF 80
++    &END MGRID
++    &POISSON
++      PERIODIC NONE
++      POISSON_SOLVER ANALYTIC
++    &END POISSON
++    &PRINT
++      &MOMENTS
++        PERIODIC FALSE
++      &END MOMENTS
++    &END PRINT
++    &QS
++      # removes the matrix blocks between the two molecules
++      EPS_FILTER_MATRIX 1.0E-5
++      METHOD GPW
++    &END QS
++    &SCF
++      EPS_SCF 1.0E-6
++      SCF_GUESS ATOMIC
++      &OT
++        PRECONDITIONER FULL_SINGLE_INVERSE
++      &END OT
++    &END SCF
++    &XC
++      &XC_FUNCTIONAL PADE
++      &END XC_FUNCTIONAL
++    &END XC
++  &END DFT
++  &PROPERTIES
++    &LINRES
++      EPS 1.0E-5
++      PRECONDITIONER FULL_SINGLE_INVERSE
++      &VCD
++        &PRINT
++          &VCD
++            FILENAME __STD_OUT__
++          &END VCD
++        &END PRINT
++      &END VCD
++    &END LINRES
++  &END PROPERTIES
++  &SUBSYS
++    &CELL
++      ABC [angstrom] 12.0 4.5 4.5
++      PERIODIC NONE
++    &END CELL
++    &COORD
++      H   0.0   0.0   0.0
++      H   0.2   0.6   0.4
++      H   6.5   0.0   0.0
++      H   6.2   0.6  -0.4
++    &END COORD
++    &KIND DEFAULT
++      BASIS_SET SZV-GTH
++      POTENTIAL GTH-PADE
++    &END KIND
++  &END SUBSYS
++&END FORCE_EVAL
